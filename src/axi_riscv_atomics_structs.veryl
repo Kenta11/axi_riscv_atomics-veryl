@@ -1,0 +1,174 @@
+// Copyright (c) 2018 ETH Zurich, University of Bologna
+//
+// Copyright and related rights are licensed under the Solderpad Hardware
+// License, Version 0.51 (the "License"); you may not use this file except in
+// compliance with the License.  You may obtain a copy of the License at
+// http://solderpad.org/licenses/SHL-0.51. Unless required by applicable law
+// or agreed to in writing, software, hardware and materials distributed under
+// this License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+// CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+
+// Wrapper for the AXI RISC-V Atomics Adapter that exposes AXI SystemVerilog structs.
+//
+// See the header of `axi_riscv_atomics` for a description.
+//
+// Author: Paul Scheffler <paulsc@iis.ee.ethz.ch>
+// Maintainer: Andreas Kurth <akurth@iis.ee.ethz.ch>
+// Ported to Veryl from src/axi_riscv_atomics_structs.sv at pulp-platform/axi_riscv_atomics@db881d4c479fe9d94b20e5e0ebb4d168282eeb0c.
+
+module axi_riscv_atomics_structs #(
+    param AxiAddrWidth   : u32  = 64                                                                  ,
+    param AxiDataWidth   : u32  = 64                                                                  ,
+    param AxiIdWidth     : u32  = 4                                                                   ,
+    param AxiUserWidth   : u32  = 1                                                                   ,
+    param AxiMaxReadTxns : u32  = 1                                                                   ,
+    param AxiMaxWriteTxns: u32  = 1                                                                   ,
+    param AxiUserAsId    : u32  = 0                                                                   ,
+    param AxiUserIdMsb   : u32  = 0                                                                   ,
+    param AxiUserIdLsb   : u32  = 0                                                                   ,
+    param RiscvWordWidth : u32  = 64                                                                  ,
+    param NAxiCuts       : u32  = 0                                                                   ,
+    param AxiAddrLSB     : u32  = $clog2(AxiDataWidth / 8)                                            ,
+    param FullBandwidth  : bit  = 1                                                                   ,
+    param CutOupPopInpGnt: bit  = 0                                                                   ,
+    param NumReservations: u32  = 2 ** (if AxiUserAsId ? AxiUserIdMsb - AxiUserIdLsb + 1 : AxiIdWidth),
+    param axi_req_t      : type = axi::axi_default_pkg::req_t                                         ,
+    param axi_rsp_t      : type = axi::axi_default_pkg::rsp_t                                         ,
+) (
+    clk_i        : input  clock    ,
+    rst_ni       : input  reset    ,
+    axi_slv_req_i: input  axi_req_t,
+    axi_slv_rsp_o: output axi_rsp_t,
+    axi_mst_req_o: output axi_req_t,
+    axi_mst_rsp_i: input  axi_rsp_t,
+) {
+    inst slv: axi::AXI_BUS #(
+        AXI_ADDR_WIDTH: AxiAddrWidth,
+        AXI_DATA_WIDTH: AxiDataWidth,
+        AXI_ID_WIDTH  : AxiIdWidth  ,
+        AXI_USER_WIDTH: AxiUserWidth,
+    );
+
+    assign slv.aw_id              = axi_slv_req_i.aw.id;
+    assign slv.aw_addr            = axi_slv_req_i.aw.addr;
+    assign slv.aw_len             = axi_slv_req_i.aw.len;
+    assign slv.aw_size            = axi_slv_req_i.aw.size;
+    assign slv.aw_burst           = axi_slv_req_i.aw.burst;
+    assign slv.aw_lock            = axi_slv_req_i.aw.lock;
+    assign slv.aw_cache           = axi_slv_req_i.aw.cache;
+    assign slv.aw_prot            = axi_slv_req_i.aw.prot;
+    assign slv.aw_qos             = axi_slv_req_i.aw.qos;
+    assign slv.aw_region          = axi_slv_req_i.aw.region;
+    assign slv.aw_atop            = axi_slv_req_i.aw.atop;
+    assign slv.aw_user            = axi_slv_req_i.aw.user;
+    assign slv.aw_valid           = axi_slv_req_i.aw_valid;
+    assign slv.w_data             = axi_slv_req_i.w.data;
+    assign slv.w_strb             = axi_slv_req_i.w.strb;
+    assign slv.w_last             = axi_slv_req_i.w.last;
+    assign slv.w_user             = axi_slv_req_i.w.user;
+    assign slv.w_valid            = axi_slv_req_i.w_valid;
+    assign slv.b_ready            = axi_slv_req_i.b_ready;
+    assign slv.ar_id              = axi_slv_req_i.ar.id;
+    assign slv.ar_addr            = axi_slv_req_i.ar.addr;
+    assign slv.ar_len             = axi_slv_req_i.ar.len;
+    assign slv.ar_size            = axi_slv_req_i.ar.size;
+    assign slv.ar_burst           = axi_slv_req_i.ar.burst;
+    assign slv.ar_lock            = axi_slv_req_i.ar.lock;
+    assign slv.ar_cache           = axi_slv_req_i.ar.cache;
+    assign slv.ar_prot            = axi_slv_req_i.ar.prot;
+    assign slv.ar_qos             = axi_slv_req_i.ar.qos;
+    assign slv.ar_region          = axi_slv_req_i.ar.region;
+    assign slv.ar_user            = axi_slv_req_i.ar.user;
+    assign slv.ar_valid           = axi_slv_req_i.ar_valid;
+    assign slv.r_ready            = axi_slv_req_i.r_ready;
+    assign axi_slv_rsp_o.aw_ready = slv.aw_ready;
+    assign axi_slv_rsp_o.ar_ready = slv.ar_ready;
+    assign axi_slv_rsp_o.w_ready  = slv.w_ready;
+    assign axi_slv_rsp_o.b_valid  = slv.b_valid;
+    assign axi_slv_rsp_o.b.id     = slv.b_id;
+    assign axi_slv_rsp_o.b.resp   = slv.b_resp;
+    assign axi_slv_rsp_o.b.user   = slv.b_user;
+    assign axi_slv_rsp_o.r_valid  = slv.r_valid;
+    assign axi_slv_rsp_o.r.id     = slv.r_id;
+    assign axi_slv_rsp_o.r.data   = slv.r_data;
+    assign axi_slv_rsp_o.r.resp   = slv.r_resp;
+    assign axi_slv_rsp_o.r.last   = slv.r_last;
+    assign axi_slv_rsp_o.r.user   = slv.r_user;
+
+    inst mst: axi::AXI_BUS #(
+        AXI_ADDR_WIDTH: AxiAddrWidth,
+        AXI_DATA_WIDTH: AxiDataWidth,
+        AXI_ID_WIDTH  : AxiIdWidth  ,
+        AXI_USER_WIDTH: AxiUserWidth,
+    );
+
+    assign axi_mst_req_o.aw.id     = mst.aw_id;
+    assign axi_mst_req_o.aw.addr   = mst.aw_addr;
+    assign axi_mst_req_o.aw.len    = mst.aw_len;
+    assign axi_mst_req_o.aw.size   = mst.aw_size;
+    assign axi_mst_req_o.aw.burst  = mst.aw_burst;
+    assign axi_mst_req_o.aw.lock   = mst.aw_lock;
+    assign axi_mst_req_o.aw.cache  = mst.aw_cache;
+    assign axi_mst_req_o.aw.prot   = mst.aw_prot;
+    assign axi_mst_req_o.aw.qos    = mst.aw_qos;
+    assign axi_mst_req_o.aw.region = mst.aw_region;
+    assign axi_mst_req_o.aw.atop   = mst.aw_atop;
+    assign axi_mst_req_o.aw.user   = mst.aw_user;
+    assign axi_mst_req_o.aw_valid  = mst.aw_valid;
+    assign axi_mst_req_o.w.data    = mst.w_data;
+    assign axi_mst_req_o.w.strb    = mst.w_strb;
+    assign axi_mst_req_o.w.last    = mst.w_last;
+    assign axi_mst_req_o.w.user    = mst.w_user;
+    assign axi_mst_req_o.w_valid   = mst.w_valid;
+    assign axi_mst_req_o.b_ready   = mst.b_ready;
+    assign axi_mst_req_o.ar.id     = mst.ar_id;
+    assign axi_mst_req_o.ar.addr   = mst.ar_addr;
+    assign axi_mst_req_o.ar.len    = mst.ar_len;
+    assign axi_mst_req_o.ar.size   = mst.ar_size;
+    assign axi_mst_req_o.ar.burst  = mst.ar_burst;
+    assign axi_mst_req_o.ar.lock   = mst.ar_lock;
+    assign axi_mst_req_o.ar.cache  = mst.ar_cache;
+    assign axi_mst_req_o.ar.prot   = mst.ar_prot;
+    assign axi_mst_req_o.ar.qos    = mst.ar_qos;
+    assign axi_mst_req_o.ar.region = mst.ar_region;
+    assign axi_mst_req_o.ar.user   = mst.ar_user;
+    assign axi_mst_req_o.ar_valid  = mst.ar_valid;
+    assign axi_mst_req_o.r_ready   = mst.r_ready;
+    assign mst.aw_ready            = axi_mst_rsp_i.aw_ready;
+    assign mst.ar_ready            = axi_mst_rsp_i.ar_ready;
+    assign mst.w_ready             = axi_mst_rsp_i.w_ready;
+    assign mst.b_valid             = axi_mst_rsp_i.b_valid;
+    assign mst.b_id                = axi_mst_rsp_i.b.id;
+    assign mst.b_resp              = axi_mst_rsp_i.b.resp;
+    assign mst.b_user              = axi_mst_rsp_i.b.user;
+    assign mst.r_valid             = axi_mst_rsp_i.r_valid;
+    assign mst.r_id                = axi_mst_rsp_i.r.id;
+    assign mst.r_data              = axi_mst_rsp_i.r.data;
+    assign mst.r_resp              = axi_mst_rsp_i.r.resp;
+    assign mst.r_last              = axi_mst_rsp_i.r.last;
+    assign mst.r_user              = axi_mst_rsp_i.r.user;
+
+    inst i_axi_riscv_atomics_wrap: axi_riscv_atomics_wrap #(
+        AXI_ADDR_WIDTH     : AxiAddrWidth   ,
+        AXI_DATA_WIDTH     : AxiDataWidth   ,
+        AXI_ID_WIDTH       : AxiIdWidth     ,
+        AXI_USER_WIDTH     : AxiUserWidth   ,
+        AXI_MAX_READ_TXNS  : AxiMaxReadTxns ,
+        AXI_MAX_WRITE_TXNS : AxiMaxWriteTxns,
+        AXI_USER_AS_ID     : AxiUserAsId    ,
+        AXI_USER_ID_MSB    : AxiUserIdMsb   ,
+        AXI_USER_ID_LSB    : AxiUserIdLsb   ,
+        AXI_ADDR_LSB       : AxiAddrLSB     ,
+        RISCV_WORD_WIDTH   : RiscvWordWidth ,
+        N_AXI_CUT          : NAxiCuts       ,
+        FULL_BANDWIDTH     : FullBandwidth  ,
+        CUT_OUP_POP_INP_GNT: CutOupPopInpGnt,
+        NUM_RESERVATIONS   : NumReservations,
+    ) (
+        clk_i   ,
+        rst_ni  ,
+        mst     ,
+        slv     ,
+    );
+}

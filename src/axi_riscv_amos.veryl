@@ -1,0 +1,963 @@
+// Copyright (c) 2018 ETH Zurich, University of Bologna
+//
+// Copyright and related rights are licensed under the Solderpad Hardware
+// License, Version 0.51 (the "License"); you may not use this file except in
+// compliance with the License.  You may obtain a copy of the License at
+// http://solderpad.org/licenses/SHL-0.51. Unless required by applicable law
+// or agreed to in writing, software, hardware and materials distributed under
+// this License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+// CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+
+// AXI RISC-V Atomic Operations (AMOs) Adapter
+//
+// This adapter implements atomic memory operations in accordance with the RVWMO memory consistency
+// model.
+//
+// Interface notes:
+// -  This module has combinational paths between AXI inputs and outputs for minimum latency. Add
+//    slices upstream or downstream or in both directions if combinatorial paths become too long.
+//    The module adheres to the AXI ready/valid dependency specification to prevent combinatorial
+//    loops.
+// Ported to Veryl from src/axi_riscv_amos.sv at pulp-platform/axi_riscv_atomics@db881d4c479fe9d94b20e5e0ebb4d168282eeb0c.
+
+module axi_riscv_amos #(
+    param AXI_ADDR_WIDTH    : u32 = 64                ,
+    param AXI_DATA_WIDTH    : u32 = 64                ,
+    param AXI_ID_WIDTH      : u32 = 4                 ,
+    param AXI_USER_WIDTH    : u32 = 1                 ,
+    param AXI_MAX_WRITE_TXNS: u32 = 1                 ,
+    param RISCV_WORD_WIDTH  : u32 = 64                ,
+    const AXI_STRB_WIDTH    : u32 = AXI_DATA_WIDTH / 8,
+) (
+    clk_i          : input  clock                ,
+    rst_ni         : input  reset                ,
+    slv_aw_addr_i  : input  logic<AXI_ADDR_WIDTH>,
+    slv_aw_prot_i  : input  logic<3>             ,
+    slv_aw_region_i: input  logic<4>             ,
+    slv_aw_atop_i  : input  logic<6>             ,
+    slv_aw_len_i   : input  logic<8>             ,
+    slv_aw_size_i  : input  logic<3>             ,
+    slv_aw_burst_i : input  logic<2>             ,
+    slv_aw_lock_i  : input  logic                ,
+    slv_aw_cache_i : input  logic<4>             ,
+    slv_aw_qos_i   : input  logic<4>             ,
+    slv_aw_id_i    : input  logic<AXI_ID_WIDTH>  ,
+    slv_aw_user_i  : input  logic<AXI_USER_WIDTH>,
+    slv_aw_ready_o : output logic                ,
+    slv_aw_valid_i : input  logic                ,
+    slv_ar_addr_i  : input  logic<AXI_ADDR_WIDTH>,
+    slv_ar_prot_i  : input  logic<3>             ,
+    slv_ar_region_i: input  logic<4>             ,
+    slv_ar_len_i   : input  logic<8>             ,
+    slv_ar_size_i  : input  logic<3>             ,
+    slv_ar_burst_i : input  logic<2>             ,
+    slv_ar_lock_i  : input  logic                ,
+    slv_ar_cache_i : input  logic<4>             ,
+    slv_ar_qos_i   : input  logic<4>             ,
+    slv_ar_id_i    : input  logic<AXI_ID_WIDTH>  ,
+    slv_ar_user_i  : input  logic<AXI_USER_WIDTH>,
+    slv_ar_ready_o : output logic                ,
+    slv_ar_valid_i : input  logic                ,
+    slv_w_data_i   : input  logic<AXI_DATA_WIDTH>,
+    slv_w_strb_i   : input  logic<AXI_STRB_WIDTH>,
+    slv_w_user_i   : input  logic<AXI_USER_WIDTH>,
+    slv_w_last_i   : input  logic                ,
+    slv_w_ready_o  : output logic                ,
+    slv_w_valid_i  : input  logic                ,
+    slv_r_data_o   : output logic<AXI_DATA_WIDTH>,
+    slv_r_resp_o   : output logic<2>             ,
+    slv_r_last_o   : output logic                ,
+    slv_r_id_o     : output logic<AXI_ID_WIDTH>  ,
+    slv_r_user_o   : output logic<AXI_USER_WIDTH>,
+    slv_r_ready_i  : input  logic                ,
+    slv_r_valid_o  : output logic                ,
+    slv_b_resp_o   : output logic<2>             ,
+    slv_b_id_o     : output logic<AXI_ID_WIDTH>  ,
+    slv_b_user_o   : output logic<AXI_USER_WIDTH>,
+    slv_b_ready_i  : input  logic                ,
+    slv_b_valid_o  : output logic                ,
+    mst_aw_addr_o  : output logic<AXI_ADDR_WIDTH>,
+    mst_aw_prot_o  : output logic<3>             ,
+    mst_aw_region_o: output logic<4>             ,
+    mst_aw_atop_o  : output logic<6>             ,
+    mst_aw_len_o   : output logic<8>             ,
+    mst_aw_size_o  : output logic<3>             ,
+    mst_aw_burst_o : output logic<2>             ,
+    mst_aw_lock_o  : output logic                ,
+    mst_aw_cache_o : output logic<4>             ,
+    mst_aw_qos_o   : output logic<4>             ,
+    mst_aw_id_o    : output logic<AXI_ID_WIDTH>  ,
+    mst_aw_user_o  : output logic<AXI_USER_WIDTH>,
+    mst_aw_ready_i : input  logic                ,
+    mst_aw_valid_o : output logic                ,
+    mst_ar_addr_o  : output logic<AXI_ADDR_WIDTH>,
+    mst_ar_prot_o  : output logic<3>             ,
+    mst_ar_region_o: output logic<4>             ,
+    mst_ar_len_o   : output logic<8>             ,
+    mst_ar_size_o  : output logic<3>             ,
+    mst_ar_burst_o : output logic<2>             ,
+    mst_ar_lock_o  : output logic                ,
+    mst_ar_cache_o : output logic<4>             ,
+    mst_ar_qos_o   : output logic<4>             ,
+    mst_ar_id_o    : output logic<AXI_ID_WIDTH>  ,
+    mst_ar_user_o  : output logic<AXI_USER_WIDTH>,
+    mst_ar_ready_i : input  logic                ,
+    mst_ar_valid_o : output logic                ,
+    mst_w_data_o   : output logic<AXI_DATA_WIDTH>,
+    mst_w_strb_o   : output logic<AXI_STRB_WIDTH>,
+    mst_w_user_o   : output logic<AXI_USER_WIDTH>,
+    mst_w_last_o   : output logic                ,
+    mst_w_ready_i  : input  logic                ,
+    mst_w_valid_o  : output logic                ,
+    mst_r_data_i   : input  logic<AXI_DATA_WIDTH>,
+    mst_r_resp_i   : input  logic<2>             ,
+    mst_r_last_i   : input  logic                ,
+    mst_r_id_i     : input  logic<AXI_ID_WIDTH>  ,
+    mst_r_user_i   : input  logic<AXI_USER_WIDTH>,
+    mst_r_ready_o  : output logic                ,
+    mst_r_valid_i  : input  logic                ,
+    mst_b_resp_i   : input  logic<2>             ,
+    mst_b_id_i     : input  logic<AXI_ID_WIDTH>  ,
+    mst_b_user_i   : input  logic<AXI_USER_WIDTH>,
+    mst_b_ready_o  : output logic                ,
+    mst_b_valid_i  : input  logic                ,
+) {
+    const OUTSTND_BURSTS_WIDTH: u32 = $clog2(AXI_MAX_WRITE_TXNS + 1);
+    const AXI_ALU_RATIO       : u32 = AXI_DATA_WIDTH / RISCV_WORD_WIDTH;
+
+    enum aw_state_t: logic<2> {
+        FEEDTHROUGH_AW,
+        WAIT_RESULT_AW,
+        SEND_AW,
+    }
+    import aw_state_t::*;
+    var aw_state_d: aw_state_t;
+    var aw_state_q: aw_state_t;
+
+    enum w_state_t: logic<3> {
+        FEEDTHROUGH_W,
+        WAIT_DATA_W,
+        WAIT_RESULT_W,
+        WAIT_CHANNEL_W,
+        SEND_W,
+    }
+    import w_state_t::*;
+    var w_state_d: w_state_t;
+    var w_state_q: w_state_t;
+
+    enum b_state_t: logic<2> {
+        FEEDTHROUGH_B,
+        WAIT_COMPLETE_B,
+        WAIT_CHANNEL_B,
+        SEND_B,
+    }
+    import b_state_t::*;
+    var b_state_d: b_state_t;
+    var b_state_q: b_state_t;
+
+    enum ar_state_t: logic<2> {
+        FEEDTHROUGH_AR,
+        WAIT_CHANNEL_AR,
+        SEND_AR,
+    }
+    import ar_state_t::*;
+    var ar_state_d: ar_state_t;
+    var ar_state_q: ar_state_t;
+
+    enum r_state_t: logic<2> {
+        FEEDTHROUGH_R,
+        WAIT_DATA_R,
+        WAIT_CHANNEL_R,
+        SEND_R,
+    }
+    import r_state_t::*;
+    var r_state_d: r_state_t;
+    var r_state_q: r_state_t;
+
+    enum atop_req_t: logic<2> {
+        NONE,
+        INVALID,
+        LOAD,
+        STORE,
+    }
+    import atop_req_t::*;
+    var atop_valid_d: atop_req_t;
+    var atop_valid_q: atop_req_t;
+
+    var addr_d     : logic<AXI_ADDR_WIDTH>      ;
+    var addr_q     : logic<AXI_ADDR_WIDTH>      ;
+    var id_d       : logic<AXI_ID_WIDTH>        ;
+    var id_q       : logic<AXI_ID_WIDTH>        ;
+    var strb_d     : logic<AXI_STRB_WIDTH>      ;
+    var strb_q     : logic<AXI_STRB_WIDTH>      ;
+    var size_d     : logic<3>                   ;
+    var size_q     : logic<3>                   ;
+    var atop_d     : logic<6>                   ;
+    var atop_q     : logic<6>                   ;
+    var cache_d    : logic<4>                   ;
+    var cache_q    : logic<4>                   ;
+    var prot_d     : logic<3>                   ;
+    var prot_q     : logic<3>                   ;
+    var qos_d      : logic<4>                   ;
+    var qos_q      : logic<4>                   ;
+    var region_d   : logic<4>                   ;
+    var region_q   : logic<4>                   ;
+    var r_resp_d   : logic<2>                   ;
+    var r_resp_q   : logic<2>                   ;
+    var aw_user_d  : logic<AXI_USER_WIDTH>      ;
+    var aw_user_q  : logic<AXI_USER_WIDTH>      ;
+    var w_user_d   : logic<AXI_USER_WIDTH>      ;
+    var w_user_q   : logic<AXI_USER_WIDTH>      ;
+    var r_user_d   : logic<AXI_USER_WIDTH>      ;
+    var r_user_q   : logic<AXI_USER_WIDTH>      ;
+    var w_data_d   : logic<AXI_DATA_WIDTH>      ;
+    var w_data_q   : logic<AXI_DATA_WIDTH>      ;
+    var r_data_d   : logic<AXI_DATA_WIDTH>      ;
+    var r_data_q   : logic<AXI_DATA_WIDTH>      ;
+    var result_d   : logic<AXI_DATA_WIDTH>      ;
+    var result_q   : logic<AXI_DATA_WIDTH>      ;
+    var w_d_valid_d: logic                      ;
+    var w_d_valid_q: logic                      ;
+    var r_d_valid_d: logic                      ;
+    var r_d_valid_q: logic                      ;
+    var aw_trans_d : logic<OUTSTND_BURSTS_WIDTH>;
+    var aw_trans_q : logic<OUTSTND_BURSTS_WIDTH>;
+    var w_cnt_d    : logic<OUTSTND_BURSTS_WIDTH>;
+    var w_cnt_q    : logic<OUTSTND_BURSTS_WIDTH>;
+    var w_cnt_req_d: logic<OUTSTND_BURSTS_WIDTH>;
+    var w_cnt_req_q: logic<OUTSTND_BURSTS_WIDTH>;
+    var w_cnt_inj_d: logic<OUTSTND_BURSTS_WIDTH>;
+    var w_cnt_inj_q: logic<OUTSTND_BURSTS_WIDTH>;
+
+    var adapter_ready        : logic;
+    var transaction_collision: logic;
+    var atop_r_resp_d        : logic;
+    var atop_r_resp_q        : logic;
+    var force_wf_d           : logic;
+    var force_wf_q           : logic;
+    var start_wf_d           : logic;
+    var start_wf_q           : logic;
+    var b_resp_valid         : logic;
+    var aw_valid             : logic;
+    var aw_ready             : logic;
+    var aw_free              : logic;
+    var w_valid              : logic;
+    var w_ready              : logic;
+    var w_free               : logic;
+    var b_valid              : logic;
+    var b_ready              : logic;
+    var b_free               : logic;
+    var ar_valid             : logic;
+    var ar_ready             : logic;
+    var ar_free              : logic;
+    var r_valid              : logic;
+    var r_ready              : logic;
+    var r_free               : logic;
+
+    var alu_operand_a : logic<RISCV_WORD_WIDTH>               ;
+    var alu_operand_b : logic<RISCV_WORD_WIDTH>               ;
+    var alu_result    : logic<RISCV_WORD_WIDTH>               ;
+    var alu_result_ext: logic<AXI_DATA_WIDTH>                 ;
+    var op_a          : logic<AXI_ALU_RATIO, RISCV_WORD_WIDTH>;
+    var op_b          : logic<AXI_ALU_RATIO, RISCV_WORD_WIDTH>;
+    var op_a_sign_ext : logic<AXI_ALU_RATIO, RISCV_WORD_WIDTH>;
+    var op_b_sign_ext : logic<AXI_ALU_RATIO, RISCV_WORD_WIDTH>;
+    var res           : logic<AXI_ALU_RATIO, RISCV_WORD_WIDTH>;
+    var strb_ext      : logic<AXI_STRB_WIDTH, 8>              ;
+    var sign_a        : logic                                 ;
+    var sign_b        : logic                                 ;
+
+    assign adapter_ready = (aw_state_q == FEEDTHROUGH_AW) && (w_state_q == FEEDTHROUGH_W)
+        && (b_state_q == FEEDTHROUGH_B) && (ar_state_q == FEEDTHROUGH_AR) && (r_state_q == FEEDTHROUGH_R);
+
+    assign aw_free = ~aw_valid | aw_ready;
+    assign w_free  = ~w_valid | w_ready;
+    assign b_free  = ~b_valid | b_ready;
+    assign ar_free = ~ar_valid | ar_ready;
+    assign r_free  = ~r_valid | r_ready;
+
+    always_ff (clk_i, rst_ni) {
+        if_reset {
+            aw_valid = 0;
+            aw_ready = 0;
+            w_valid  = 0;
+            w_ready  = 0;
+            b_valid  = 0;
+            b_ready  = 0;
+            ar_valid = 0;
+            ar_ready = 0;
+            r_valid  = 0;
+            r_ready  = 0;
+        } else {
+            aw_valid = mst_aw_valid_o;
+            aw_ready = mst_aw_ready_i;
+            w_valid  = mst_w_valid_o;
+            w_ready  = mst_w_ready_i;
+            b_valid  = slv_b_valid_o;
+            b_ready  = slv_b_ready_i;
+            ar_valid = mst_ar_valid_o;
+            ar_ready = mst_ar_ready_i;
+            r_valid  = slv_r_valid_o;
+            r_ready  = slv_r_ready_i;
+        }
+    }
+
+    assign transaction_collision = (slv_aw_addr_i <: (addr_q + (8'h01 << size_q)))
+        & (addr_q <: (slv_aw_addr_i + (8'h01 << slv_aw_size_i)));
+
+    always_comb {
+        atop_valid_d  = atop_valid_q;
+        atop_r_resp_d = atop_r_resp_q;
+        if adapter_ready {
+            atop_valid_d  = NONE;
+            atop_r_resp_d = 1'b0;
+            if slv_aw_valid_i && (slv_aw_atop_i[5:4] != axi::axi_pkg::ATOP_NONE) {
+                atop_valid_d = INVALID;
+                if (slv_aw_atop_i == axi::axi_pkg::ATOP_ATOMICSWAP)
+                    || (slv_aw_atop_i[5:3] == {axi::axi_pkg::ATOP_ATOMICLOAD, axi::axi_pkg::ATOP_LITTLE_END}) {
+                    atop_valid_d = LOAD;
+                }
+                if slv_aw_atop_i[5:3] == {axi::axi_pkg::ATOP_ATOMICSTORE, axi::axi_pkg::ATOP_LITTLE_END} {
+                    atop_valid_d = STORE;
+                }
+                if slv_aw_len_i | slv_aw_lock_i {
+                    atop_valid_d = INVALID;
+                }
+                if slv_aw_size_i >: $clog2(RISCV_WORD_WIDTH / 8) {
+                    atop_valid_d = INVALID;
+                }
+                if slv_aw_atop_i[axi::axi_pkg::ATOP_R_RESP] {
+                    atop_r_resp_d = 1'b1;
+                }
+            }
+        }
+    }
+
+    always_ff (clk_i, rst_ni) {
+        if_reset {
+            atop_valid_q  = NONE;
+            atop_r_resp_q = 1'b0;
+        } else {
+            atop_valid_q  = atop_valid_d;
+            atop_r_resp_q = atop_r_resp_d;
+        }
+    }
+
+    always_comb {
+        mst_aw_id_o     = slv_aw_id_i;
+        mst_aw_addr_o   = slv_aw_addr_i;
+        mst_aw_len_o    = slv_aw_len_i;
+        mst_aw_size_o   = slv_aw_size_i;
+        mst_aw_burst_o  = slv_aw_burst_i;
+        mst_aw_lock_o   = slv_aw_lock_i;
+        mst_aw_cache_o  = slv_aw_cache_i;
+        mst_aw_prot_o   = slv_aw_prot_i;
+        mst_aw_qos_o    = slv_aw_qos_i;
+        mst_aw_region_o = slv_aw_region_i;
+        mst_aw_atop_o   = 6'b0;
+        mst_aw_user_o   = slv_aw_user_i;
+        addr_d          = addr_q;
+        id_d            = id_q;
+        size_d          = size_q;
+        atop_d          = atop_q;
+        cache_d         = cache_q;
+        prot_d          = prot_q;
+        qos_d           = qos_q;
+        region_d        = region_q;
+        aw_user_d       = aw_user_q;
+        w_cnt_inj_d     = w_cnt_inj_q;
+        aw_state_d      = aw_state_q;
+
+        if slv_aw_valid_i && (slv_aw_atop_i[5:4] != axi::axi_pkg::ATOP_NONE) {
+            mst_aw_valid_o = 1'b0;
+            slv_aw_ready_o = 1'b0;
+        } else if w_cnt_q == AXI_MAX_WRITE_TXNS || aw_trans_q == AXI_MAX_WRITE_TXNS {
+            mst_aw_valid_o = 1'b0;
+            slv_aw_ready_o = 1'b0;
+        } else if force_wf_q && aw_free {
+            mst_aw_valid_o = 1'b0;
+            slv_aw_ready_o = 1'b0;
+        } else if slv_aw_valid_i && transaction_collision && !adapter_ready {
+            mst_aw_valid_o = 1'b0;
+            slv_aw_ready_o = 1'b0;
+        } else {
+            mst_aw_valid_o = slv_aw_valid_i;
+            slv_aw_ready_o = mst_aw_ready_i;
+        }
+
+        if w_cnt_inj_q && mst_w_valid_o && mst_w_ready_i && mst_w_last_o {
+            w_cnt_inj_d = w_cnt_inj_q - 1;
+        }
+
+        case aw_state_q {
+            FEEDTHROUGH_AW: {
+                if slv_aw_valid_i && (slv_aw_atop_i[5:4] != axi::axi_pkg::ATOP_NONE) && adapter_ready {
+                    slv_aw_ready_o = 1'b1;
+                    atop_d         = slv_aw_atop_i;
+                    addr_d         = slv_aw_addr_i;
+                    id_d           = slv_aw_id_i;
+                    size_d         = slv_aw_size_i;
+                    cache_d        = slv_aw_cache_i;
+                    prot_d         = slv_aw_prot_i;
+                    qos_d          = slv_aw_qos_i;
+                    region_d       = slv_aw_region_i;
+                    aw_user_d      = slv_aw_user_i;
+                    if atop_valid_d != INVALID {
+                        aw_state_d = WAIT_RESULT_AW;
+                    }
+                }
+
+                if start_wf_q {
+                    aw_state_d = WAIT_RESULT_AW;
+                }
+            }
+
+            WAIT_RESULT_AW, SEND_AW: {
+                if (r_d_valid_q && w_d_valid_q && aw_free) || (aw_state_q == SEND_AW) {
+                    slv_aw_ready_o  = 1'b0;
+                    mst_aw_valid_o  = 1'b1;
+                    mst_aw_addr_o   = addr_q;
+                    mst_aw_len_o    = 8'h00;
+                    mst_aw_id_o     = id_q;
+                    mst_aw_size_o   = size_q;
+                    mst_aw_burst_o  = axi::axi_pkg::BURST_INCR;
+                    mst_aw_lock_o   = ~force_wf_q;
+                    mst_aw_cache_o  = cache_q;
+                    mst_aw_prot_o   = prot_q;
+                    mst_aw_qos_o    = qos_q;
+                    mst_aw_region_o = region_q;
+                    mst_aw_user_o   = aw_user_q;
+                    if mst_aw_ready_i {
+                        aw_state_d = FEEDTHROUGH_AW;
+                    } else {
+                        aw_state_d = SEND_AW;
+                    }
+                    if aw_state_q == WAIT_RESULT_AW {
+                        if w_cnt_q && mst_w_valid_o && mst_w_ready_i && mst_w_last_o {
+                            w_cnt_inj_d = w_cnt_q - 1;
+                        } else {
+                            w_cnt_inj_d = w_cnt_q;
+                        }
+                    }
+                }
+            }
+
+            default: aw_state_d = FEEDTHROUGH_AW;
+        }
+    }
+
+    always_comb {
+        mst_w_data_o = slv_w_data_i;
+        mst_w_strb_o = slv_w_strb_i;
+        mst_w_last_o = slv_w_last_i;
+        mst_w_user_o = slv_w_user_i;
+        strb_d       = strb_q;
+        w_user_d     = w_user_q;
+        w_data_d     = w_data_q;
+        result_d     = result_q;
+        w_d_valid_d  = w_d_valid_q;
+        w_cnt_req_d  = w_cnt_req_q;
+        w_state_d    = w_state_q;
+
+        if w_cnt_q == 0 {
+            slv_w_ready_o = 1'b0;
+            mst_w_valid_o = 1'b0;
+        } else {
+            mst_w_valid_o = slv_w_valid_i;
+            slv_w_ready_o = mst_w_ready_i;
+        }
+
+        case w_state_q {
+            FEEDTHROUGH_W: {
+                if adapter_ready {
+                    w_d_valid_d = 1'b0;
+                    result_d    = '0;
+
+                    if atop_valid_d != NONE {
+                        if w_cnt_q == 0 {
+                            mst_w_valid_o = 1'b0;
+                            slv_w_ready_o = 1'b1;
+                            if slv_w_valid_i {
+                                if atop_valid_d != INVALID {
+                                    w_data_d    = slv_w_data_i;
+                                    strb_d      = slv_w_strb_i;
+                                    w_user_d    = slv_w_user_i;
+                                    w_d_valid_d = 1'b1;
+                                    w_state_d   = WAIT_RESULT_W;
+                                }
+                            } else {
+                                w_cnt_req_d = '0;
+                                w_state_d   = WAIT_DATA_W;
+                            }
+                        } else {
+                            if mst_w_valid_o && mst_w_ready_i && mst_w_last_o {
+                                w_cnt_req_d = w_cnt_q - 1;
+                            } else {
+                                w_cnt_req_d = w_cnt_q;
+                            }
+                            w_state_d = WAIT_DATA_W;
+                        }
+                    }
+                }
+
+                if start_wf_q {
+                    w_state_d = WAIT_RESULT_W;
+                }
+            }
+
+            WAIT_DATA_W: {
+                if w_cnt_req_q == 0 {
+                    mst_w_valid_o = 1'b0;
+                    slv_w_ready_o = 1'b1;
+
+                    if slv_w_valid_i {
+                        if atop_valid_q == INVALID {
+                            w_state_d = FEEDTHROUGH_W;
+                        } else {
+                            w_data_d    = slv_w_data_i;
+                            strb_d      = slv_w_strb_i;
+                            w_user_d    = slv_w_user_i;
+                            w_d_valid_d = 1'b1;
+                            w_state_d   = WAIT_RESULT_W;
+                        }
+                    }
+                } else if mst_w_valid_o && mst_w_ready_i && mst_w_last_o {
+                    w_cnt_req_d = w_cnt_req_q - 1;
+                }
+            }
+
+            WAIT_RESULT_W: {
+                if r_d_valid_q && w_d_valid_q && aw_free {
+                    result_d = alu_result_ext;
+                    if w_free && w_cnt_q == 0 {
+                        slv_w_ready_o = 1'b0;
+                        mst_w_valid_o = 1'b1;
+                        mst_w_data_o  = alu_result_ext;
+                        mst_w_last_o  = 1'b1;
+                        mst_w_strb_o  = strb_q;
+                        mst_w_user_o  = w_user_q;
+                        if mst_w_ready_i {
+                            w_state_d = FEEDTHROUGH_W;
+                        } else {
+                            w_state_d = SEND_W;
+                        }
+                    } else {
+                        w_state_d = WAIT_CHANNEL_W;
+                    }
+                }
+            }
+
+            WAIT_CHANNEL_W, SEND_W: {
+                if (w_free && w_cnt_inj_q == 0) || (w_state_q == SEND_W) {
+                    slv_w_ready_o = 1'b0;
+                    mst_w_valid_o = 1'b1;
+                    mst_w_data_o  = result_q;
+                    mst_w_last_o  = 1'b1;
+                    mst_w_strb_o  = strb_q;
+                    mst_w_user_o  = w_user_q;
+                    if mst_w_ready_i {
+                        w_state_d = FEEDTHROUGH_W;
+                    } else {
+                        w_state_d = SEND_W;
+                    }
+                }
+            }
+
+            default: w_state_d = FEEDTHROUGH_W;
+        }
+    }
+
+    always_comb {
+        mst_b_ready_o = slv_b_ready_i;
+        slv_b_id_o    = mst_b_id_i;
+        slv_b_resp_o  = mst_b_resp_i;
+        slv_b_user_o  = mst_b_user_i;
+        slv_b_valid_o = mst_b_valid_i;
+        force_wf_d    = force_wf_q;
+        start_wf_d    = 1'b0;
+        b_resp_valid  = 1'b0;
+        b_state_d     = b_state_q;
+
+        case b_state_q {
+            FEEDTHROUGH_B: {
+                if adapter_ready {
+                    if atop_valid_d == LOAD || atop_valid_d == STORE {
+                        b_state_d = WAIT_COMPLETE_B;
+                    } else if atop_valid_d == INVALID {
+                        if b_free {
+                            mst_b_ready_o = 1'b0;
+                            slv_b_valid_o = 1'b1;
+                            slv_b_id_o    = slv_aw_id_i;
+                            slv_b_resp_o  = axi::axi_pkg::RESP_SLVERR;
+                            slv_b_user_o  = slv_aw_user_i;
+                            if !slv_b_ready_i {
+                                b_state_d = SEND_B;
+                            }
+                        } else {
+                            b_state_d = WAIT_CHANNEL_B;
+                        }
+                    }
+                }
+            }
+
+            WAIT_CHANNEL_B, SEND_B: {
+                if b_free || (b_state_q == SEND_B) {
+                    mst_b_ready_o = 1'b0;
+                    slv_b_valid_o = 1'b1;
+                    slv_b_id_o    = id_q;
+                    slv_b_resp_o  = axi::axi_pkg::RESP_SLVERR;
+                    slv_b_user_o  = aw_user_q;
+                    if slv_b_ready_i {
+                        b_state_d = FEEDTHROUGH_B;
+                    } else {
+                        b_state_d = SEND_B;
+                    }
+                }
+            }
+
+            WAIT_COMPLETE_B: {
+                if mst_b_valid_i && (mst_b_id_i == id_q) {
+                    if mst_b_resp_i == axi::axi_pkg::RESP_OKAY {
+                        if force_wf_q {
+                            force_wf_d   = 1'b0;
+                            b_resp_valid = 1'b1;
+                            b_state_d    = FEEDTHROUGH_B;
+                        } else {
+                            mst_b_ready_o = 1'b1;
+                            slv_b_valid_o = 1'b0;
+                            start_wf_d    = 1'b1;
+                            force_wf_d    = 1'b1;
+                        }
+                    } else if mst_b_resp_i == axi::axi_pkg::RESP_EXOKAY {
+                        b_resp_valid = 1'b1;
+                        slv_b_resp_o = axi::axi_pkg::RESP_OKAY;
+                        if slv_b_ready_i {
+                            b_state_d = FEEDTHROUGH_B;
+                        }
+                    } else {
+                        b_resp_valid = 1'b1;
+                        b_state_d    = FEEDTHROUGH_B;
+                    }
+                }
+            }
+
+            default: b_state_d = FEEDTHROUGH_B;
+        }
+    }
+
+    always_comb {
+        w_cnt_d    = w_cnt_q;
+        aw_trans_d = aw_trans_q;
+        if mst_aw_valid_o && mst_aw_ready_i {
+            w_cnt_d    += 1;
+            aw_trans_d += 1;
+        }
+        if mst_w_valid_o && mst_w_ready_i && mst_w_last_o {
+            w_cnt_d -= 1;
+        }
+        if mst_b_valid_i && mst_b_ready_o {
+            aw_trans_d -= 1;
+        }
+    }
+
+    always_ff (clk_i, rst_ni) {
+        if_reset {
+            aw_state_q  = FEEDTHROUGH_AW;
+            w_state_q   = FEEDTHROUGH_W;
+            b_state_q   = FEEDTHROUGH_B;
+            aw_trans_q  = '0;
+            w_cnt_q     = '0;
+            w_cnt_req_q = '0;
+            w_cnt_inj_q = '0;
+            force_wf_q  = 1'b0;
+            start_wf_q  = 1'b0;
+            addr_q      = '0;
+            id_q        = '0;
+            size_q      = '0;
+            strb_q      = '0;
+            cache_q     = '0;
+            prot_q      = '0;
+            qos_q       = '0;
+            region_q    = '0;
+            aw_user_q   = '0;
+            w_user_q    = '0;
+            w_data_q    = '0;
+            result_q    = '0;
+            w_d_valid_q = '0;
+            atop_q      = 6'b0;
+        } else {
+            aw_state_q  = aw_state_d;
+            w_state_q   = w_state_d;
+            b_state_q   = b_state_d;
+            aw_trans_q  = aw_trans_d;
+            w_cnt_q     = w_cnt_d;
+            w_cnt_req_q = w_cnt_req_d;
+            w_cnt_inj_q = w_cnt_inj_d;
+            force_wf_q  = force_wf_d;
+            start_wf_q  = start_wf_d;
+            addr_q      = addr_d;
+            id_q        = id_d;
+            size_q      = size_d;
+            strb_q      = strb_d;
+            cache_q     = cache_d;
+            prot_q      = prot_d;
+            qos_q       = qos_d;
+            region_q    = region_d;
+            aw_user_q   = aw_user_d;
+            w_user_q    = w_user_d;
+            w_data_q    = w_data_d;
+            result_q    = result_d;
+            w_d_valid_q = w_d_valid_d;
+            atop_q      = atop_d;
+        }
+    }
+
+    always_comb {
+        mst_ar_id_o     = slv_ar_id_i;
+        mst_ar_addr_o   = slv_ar_addr_i;
+        mst_ar_len_o    = slv_ar_len_i;
+        mst_ar_size_o   = slv_ar_size_i;
+        mst_ar_burst_o  = slv_ar_burst_i;
+        mst_ar_lock_o   = slv_ar_lock_i;
+        mst_ar_cache_o  = slv_ar_cache_i;
+        mst_ar_prot_o   = slv_ar_prot_i;
+        mst_ar_qos_o    = slv_ar_qos_i;
+        mst_ar_region_o = slv_ar_region_i;
+        mst_ar_user_o   = slv_ar_user_i;
+        mst_ar_valid_o  = 1'b0;
+        slv_ar_ready_o  = 1'b0;
+        ar_state_d      = ar_state_q;
+
+        case ar_state_q {
+            FEEDTHROUGH_AR: {
+                mst_ar_valid_o = slv_ar_valid_i;
+                slv_ar_ready_o = mst_ar_ready_i;
+
+                if adapter_ready && (atop_valid_d == LOAD || atop_valid_d == STORE) {
+                    if ar_free {
+                        slv_ar_ready_o  = 1'b0;
+                        mst_ar_valid_o  = 1'b1;
+                        mst_ar_addr_o   = slv_aw_addr_i;
+                        mst_ar_id_o     = slv_aw_id_i;
+                        mst_ar_len_o    = 8'h00;
+                        mst_ar_size_o   = slv_aw_size_i;
+                        mst_ar_burst_o  = axi::axi_pkg::BURST_INCR;
+                        mst_ar_lock_o   = ~force_wf_q;
+                        mst_ar_cache_o  = slv_aw_cache_i;
+                        mst_ar_prot_o   = slv_aw_prot_i;
+                        mst_ar_qos_o    = slv_aw_qos_i;
+                        mst_ar_region_o = slv_aw_region_i;
+                        mst_ar_user_o   = slv_aw_user_i;
+                        if !mst_ar_ready_i {
+                            ar_state_d = SEND_AR;
+                        }
+                    } else {
+                        ar_state_d = WAIT_CHANNEL_AR;
+                    }
+                }
+
+                if start_wf_q {
+                    ar_state_d = WAIT_CHANNEL_AR;
+                }
+            }
+
+            WAIT_CHANNEL_AR, SEND_AR: {
+                if (ar_free && (aw_trans_q == 0 || force_wf_q == 0)) || (ar_state_q == SEND_AR) {
+                    mst_ar_valid_o  = 1'b1;
+                    mst_ar_addr_o   = addr_q;
+                    mst_ar_id_o     = id_q;
+                    mst_ar_len_o    = 8'h00;
+                    mst_ar_size_o   = size_q;
+                    mst_ar_burst_o  = axi::axi_pkg::BURST_INCR;
+                    mst_ar_lock_o   = ~force_wf_q;
+                    mst_ar_cache_o  = cache_q;
+                    mst_ar_prot_o   = prot_q;
+                    mst_ar_qos_o    = qos_q;
+                    mst_ar_region_o = region_q;
+                    mst_ar_user_o   = aw_user_q;
+                    if mst_ar_ready_i {
+                        ar_state_d = FEEDTHROUGH_AR;
+                    } else {
+                        ar_state_d = SEND_AR;
+                    }
+                } else {
+                    mst_ar_valid_o = slv_ar_valid_i;
+                    slv_ar_ready_o = mst_ar_ready_i;
+                }
+            }
+
+            default: ar_state_d = FEEDTHROUGH_AR;
+        }
+    }
+
+    always_comb {
+        mst_r_ready_o = slv_r_ready_i;
+        slv_r_id_o    = mst_r_id_i;
+        slv_r_data_o  = mst_r_data_i;
+        slv_r_resp_o  = mst_r_resp_i;
+        slv_r_last_o  = mst_r_last_i;
+        slv_r_user_o  = mst_r_user_i;
+        slv_r_valid_o = mst_r_valid_i;
+        r_data_d      = r_data_q;
+        r_resp_d      = r_resp_q;
+        r_user_d      = r_user_q;
+        r_d_valid_d   = r_d_valid_q;
+        r_state_d     = r_state_q;
+
+        case r_state_q {
+            FEEDTHROUGH_R: {
+                if adapter_ready {
+                    r_d_valid_d = 1'b0;
+
+                    if atop_valid_d == LOAD || atop_valid_d == STORE {
+                        r_state_d = WAIT_DATA_R;
+                    } else if atop_valid_d == INVALID && atop_r_resp_d {
+                        if r_free {
+                            mst_r_ready_o = 1'b0;
+                            slv_r_valid_o = 1'b1;
+                            slv_r_data_o  = '0;
+                            slv_r_id_o    = slv_aw_id_i;
+                            slv_r_last_o  = 1'b1;
+                            slv_r_resp_o  = axi::axi_pkg::RESP_SLVERR;
+                            slv_r_user_o  = slv_aw_user_i;
+                            if !slv_r_ready_i {
+                                r_state_d = SEND_R;
+                            }
+                        } else {
+                            r_state_d = WAIT_CHANNEL_R;
+                        }
+                    }
+                }
+
+                if start_wf_q {
+                    r_d_valid_d = 1'b0;
+                    r_state_d   = WAIT_DATA_R;
+                }
+            }
+
+            WAIT_DATA_R: {
+                if mst_r_valid_i && (mst_r_id_i == id_q) {
+                    mst_r_ready_o = 1'b1;
+                    slv_r_valid_o = 1'b0;
+                    r_data_d      = mst_r_data_i;
+                    r_resp_d      = mst_r_resp_i;
+                    r_user_d      = mst_r_user_i;
+                    r_d_valid_d   = 1'b1;
+                    if atop_valid_q == STORE {
+                        r_state_d = FEEDTHROUGH_R;
+                    } else {
+                        r_state_d = WAIT_CHANNEL_R;
+                    }
+                }
+            }
+
+            WAIT_CHANNEL_R, SEND_R: {
+                if (r_free && (b_resp_valid || b_state_q != WAIT_COMPLETE_B)) || (r_state_q == SEND_R) {
+                    mst_r_ready_o = 1'b0;
+                    slv_r_valid_o = 1'b1;
+                    slv_r_data_o  = r_data_q;
+                    slv_r_id_o    = id_q;
+                    slv_r_last_o  = 1'b1;
+                    slv_r_resp_o  = r_resp_q;
+                    slv_r_user_o  = r_user_q;
+                    if atop_valid_q == INVALID && atop_r_resp_q {
+                        slv_r_data_o = '0;
+                        slv_r_resp_o = axi::axi_pkg::RESP_SLVERR;
+                        slv_r_user_o = aw_user_q;
+                    }
+                    if slv_r_ready_i {
+                        r_state_d = FEEDTHROUGH_R;
+                    } else {
+                        r_state_d = SEND_R;
+                    }
+                }
+
+                if start_wf_q {
+                    r_d_valid_d = 1'b0;
+                    r_state_d   = WAIT_DATA_R;
+                }
+            }
+
+            default: r_state_d = FEEDTHROUGH_R;
+        }
+    }
+
+    always_ff (clk_i, rst_ni) {
+        if_reset {
+            ar_state_q  = FEEDTHROUGH_AR;
+            r_state_q   = FEEDTHROUGH_R;
+            r_data_q    = '0;
+            r_resp_q    = '0;
+            r_user_q    = '0;
+            r_d_valid_q = 1'b0;
+        } else {
+            ar_state_q  = ar_state_d;
+            r_state_q   = r_state_d;
+            r_data_q    = r_data_d;
+            r_resp_q    = r_resp_d;
+            r_user_q    = r_user_d;
+            r_d_valid_q = r_d_valid_d;
+        }
+    }
+
+    assign op_a           = r_data_q & strb_ext;
+    assign op_b           = w_data_q & strb_ext;
+    assign sign_a         = |(op_a & ~(strb_ext >> 1));
+    assign sign_b         = |(op_b & ~(strb_ext >> 1));
+    assign alu_result_ext = res;
+
+    if AXI_ALU_RATIO == 1 && RISCV_WORD_WIDTH == 32 :genblk1 {
+        assign alu_operand_a = op_a;
+        assign alu_operand_b = op_b;
+        assign res           = alu_result;
+    } else if AXI_ALU_RATIO == 1 && RISCV_WORD_WIDTH == 64 {
+        assign res = alu_result;
+        always_comb {
+            op_a_sign_ext = op_a | ({sign_a repeat AXI_ALU_RATIO * RISCV_WORD_WIDTH} & ~strb_ext);
+            op_b_sign_ext = op_b | ({sign_b repeat AXI_ALU_RATIO * RISCV_WORD_WIDTH} & ~strb_ext);
+
+            if atop_q[2:0] == axi::axi_pkg::ATOP_SMAX || atop_q[2:0] == axi::axi_pkg::ATOP_SMIN {
+                alu_operand_a = op_a_sign_ext;
+                alu_operand_b = op_b_sign_ext;
+            } else {
+                alu_operand_a = op_a;
+                alu_operand_b = op_b;
+            }
+        }
+    } else {
+        always_comb {
+            op_a_sign_ext = op_a | ({sign_a repeat AXI_ALU_RATIO * RISCV_WORD_WIDTH} & ~strb_ext);
+            op_b_sign_ext = op_b | ({sign_b repeat AXI_ALU_RATIO * RISCV_WORD_WIDTH} & ~strb_ext);
+
+            if atop_q[2:0] == axi::axi_pkg::ATOP_SMAX || atop_q[2:0] == axi::axi_pkg::ATOP_SMIN {
+                alu_operand_a = op_a_sign_ext[addr_q[$clog2(AXI_DATA_WIDTH / 8) - 1:$clog2(RISCV_WORD_WIDTH / 8)]];
+                alu_operand_b = op_b_sign_ext[addr_q[$clog2(AXI_DATA_WIDTH / 8) - 1:$clog2(RISCV_WORD_WIDTH / 8)]];
+            } else {
+                alu_operand_a = op_a[addr_q[$clog2(AXI_DATA_WIDTH / 8) - 1:$clog2(RISCV_WORD_WIDTH / 8)]];
+                alu_operand_b = op_b[addr_q[$clog2(AXI_DATA_WIDTH / 8) - 1:$clog2(RISCV_WORD_WIDTH / 8)]];
+            }
+            res                                                                      = '0;
+            res[addr_q[$clog2(AXI_DATA_WIDTH / 8) - 1:$clog2(RISCV_WORD_WIDTH / 8)]] = alu_result;
+        }
+    }
+
+    for i in 0..AXI_STRB_WIDTH :genblk2 {
+        always_comb {
+            if strb_q[i] {
+                strb_ext[i] = 8'hFF;
+            } else {
+                strb_ext[i] = 8'h00;
+            }
+        }
+    }
+
+    inst i_amo_alu: axi_riscv_amos_alu #(
+        DATA_WIDTH: RISCV_WORD_WIDTH,
+    ) (
+        amo_op_i       : atop_q       ,
+        amo_operand_a_i: alu_operand_a,
+        amo_operand_b_i: alu_operand_b,
+        amo_result_o   : alu_result   ,
+    );
+}

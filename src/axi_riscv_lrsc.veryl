@@ -1,0 +1,936 @@
+// Copyright (c) 2018 ETH Zurich, University of Bologna
+//
+// Copyright and related rights are licensed under the Solderpad Hardware
+// License, Version 0.51 (the "License"); you may not use this file except in
+// compliance with the License.  You may obtain a copy of the License at
+// http://solderpad.org/licenses/SHL-0.51. Unless required by applicable law
+// or agreed to in writing, software, hardware and materials distributed under
+// this License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+// CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+
+// AXI RISC-V LR/SC Adapter
+//
+// This adapter adds support for AXI4 exclusive accesses to a slave that natively does not support
+// exclusive accesses.  It is to be placed between that slave and the upstream master port, so that
+// the `mst` port of this module drives the slave and the `slv` port of this module is driven by
+// the upstream master.
+//
+// Exclusive accesses are only enabled for a range of addresses specified through parameters.  All
+// addresses within that range are guaranteed to fulfill the constraints described in A7.2 of the
+// AXI4 standard, both for normal and exclusive memory accesses.  Addresses outside that range
+// behave like a slave that does not support exclusive memory accesses (see AXI4, A7.2.5).
+//
+// Limitations:
+//  -   The adapter does not support bursts in exclusive accessing.  Only single words can be
+//      reserved.
+//
+// Maintainer: Andreas Kurth <akurth@iis.ee.ethz.ch>
+// Ported to Veryl from src/axi_riscv_lrsc.sv at pulp-platform/axi_riscv_atomics@db881d4c479fe9d94b20e5e0ebb4d168282eeb0c.
+
+module axi_riscv_lrsc #(
+    param ADDR_BEGIN         : u64 = 0                                                                              ,
+    param ADDR_END           : u64 = 0                                                                              ,
+    param AXI_ADDR_WIDTH     : u32 = 64                                                                             ,
+    param AXI_DATA_WIDTH     : u32 = 64                                                                             ,
+    param AXI_ID_WIDTH       : u32 = 4                                                                              ,
+    param AXI_USER_WIDTH     : u32 = 1                                                                              ,
+    param AXI_MAX_READ_TXNS  : u32 = 1                                                                              ,
+    param AXI_MAX_WRITE_TXNS : u32 = 1                                                                              ,
+    param AXI_USER_AS_ID     : bit = 1'b0                                                                           ,
+    param AXI_USER_ID_MSB    : u32 = 0                                                                              ,
+    param AXI_USER_ID_LSB    : u32 = 0                                                                              ,
+    param AXI_ADDR_LSB       : u32 = $clog2(AXI_DATA_WIDTH / 8)                                                     ,
+    param DEBUG              : bit = 1'b0                                                                           ,
+    param FULL_BANDWIDTH     : bit = 1'b1                                                                           ,
+    param CUT_OUP_POP_INP_GNT: bit = 1'b0                                                                           ,
+    param NUM_RESERVATIONS   : u32 = 2 ** (if AXI_USER_AS_ID ? AXI_USER_ID_MSB - AXI_USER_ID_LSB + 1 : AXI_ID_WIDTH),
+    const AXI_STRB_WIDTH     : u32 = AXI_DATA_WIDTH / 8                                                             ,
+) (
+    clk_i          : input  clock                ,
+    rst_ni         : input  reset                ,
+    slv_aw_addr_i  : input  logic<AXI_ADDR_WIDTH>,
+    slv_aw_prot_i  : input  logic<3>             ,
+    slv_aw_region_i: input  logic<4>             ,
+    slv_aw_atop_i  : input  logic<6>             ,
+    slv_aw_len_i   : input  logic<8>             ,
+    slv_aw_size_i  : input  logic<3>             ,
+    slv_aw_burst_i : input  logic<2>             ,
+    slv_aw_lock_i  : input  logic                ,
+    slv_aw_cache_i : input  logic<4>             ,
+    slv_aw_qos_i   : input  logic<4>             ,
+    slv_aw_id_i    : input  logic<AXI_ID_WIDTH>  ,
+    slv_aw_user_i  : input  logic<AXI_USER_WIDTH>,
+    slv_aw_ready_o : output logic                ,
+    slv_aw_valid_i : input  logic                ,
+    slv_ar_addr_i  : input  logic<AXI_ADDR_WIDTH>,
+    slv_ar_prot_i  : input  logic<3>             ,
+    slv_ar_region_i: input  logic<4>             ,
+    slv_ar_len_i   : input  logic<8>             ,
+    slv_ar_size_i  : input  logic<3>             ,
+    slv_ar_burst_i : input  logic<2>             ,
+    slv_ar_lock_i  : input  logic                ,
+    slv_ar_cache_i : input  logic<4>             ,
+    slv_ar_qos_i   : input  logic<4>             ,
+    slv_ar_id_i    : input  logic<AXI_ID_WIDTH>  ,
+    slv_ar_user_i  : input  logic<AXI_USER_WIDTH>,
+    slv_ar_ready_o : output logic                ,
+    slv_ar_valid_i : input  logic                ,
+    slv_w_data_i   : input  logic<AXI_DATA_WIDTH>,
+    slv_w_strb_i   : input  logic<AXI_STRB_WIDTH>,
+    slv_w_user_i   : input  logic<AXI_USER_WIDTH>,
+    slv_w_last_i   : input  logic                ,
+    slv_w_ready_o  : output logic                ,
+    slv_w_valid_i  : input  logic                ,
+    slv_r_data_o   : output logic<AXI_DATA_WIDTH>,
+    slv_r_resp_o   : output logic<2>             ,
+    slv_r_last_o   : output logic                ,
+    slv_r_id_o     : output logic<AXI_ID_WIDTH>  ,
+    slv_r_user_o   : output logic<AXI_USER_WIDTH>,
+    slv_r_ready_i  : input  logic                ,
+    slv_r_valid_o  : output logic                ,
+    slv_b_resp_o   : output logic<2>             ,
+    slv_b_id_o     : output logic<AXI_ID_WIDTH>  ,
+    slv_b_user_o   : output logic<AXI_USER_WIDTH>,
+    slv_b_ready_i  : input  logic                ,
+    slv_b_valid_o  : output logic                ,
+    mst_aw_addr_o  : output logic<AXI_ADDR_WIDTH>,
+    mst_aw_prot_o  : output logic<3>             ,
+    mst_aw_region_o: output logic<4>             ,
+    mst_aw_atop_o  : output logic<6>             ,
+    mst_aw_len_o   : output logic<8>             ,
+    mst_aw_size_o  : output logic<3>             ,
+    mst_aw_burst_o : output logic<2>             ,
+    mst_aw_lock_o  : output logic                ,
+    mst_aw_cache_o : output logic<4>             ,
+    mst_aw_qos_o   : output logic<4>             ,
+    mst_aw_id_o    : output logic<AXI_ID_WIDTH>  ,
+    mst_aw_user_o  : output logic<AXI_USER_WIDTH>,
+    mst_aw_ready_i : input  logic                ,
+    mst_aw_valid_o : output logic                ,
+    mst_ar_addr_o  : output logic<AXI_ADDR_WIDTH>,
+    mst_ar_prot_o  : output logic<3>             ,
+    mst_ar_region_o: output logic<4>             ,
+    mst_ar_len_o   : output logic<8>             ,
+    mst_ar_size_o  : output logic<3>             ,
+    mst_ar_burst_o : output logic<2>             ,
+    mst_ar_lock_o  : output logic                ,
+    mst_ar_cache_o : output logic<4>             ,
+    mst_ar_qos_o   : output logic<4>             ,
+    mst_ar_id_o    : output logic<AXI_ID_WIDTH>  ,
+    mst_ar_user_o  : output logic<AXI_USER_WIDTH>,
+    mst_ar_ready_i : input  logic                ,
+    mst_ar_valid_o : output logic                ,
+    mst_w_data_o   : output logic<AXI_DATA_WIDTH>,
+    mst_w_strb_o   : output logic<AXI_STRB_WIDTH>,
+    mst_w_user_o   : output logic<AXI_USER_WIDTH>,
+    mst_w_last_o   : output logic                ,
+    mst_w_ready_i  : input  logic                ,
+    mst_w_valid_o  : output logic                ,
+    mst_r_data_i   : input  logic<AXI_DATA_WIDTH>,
+    mst_r_resp_i   : input  logic<2>             ,
+    mst_r_last_i   : input  logic                ,
+    mst_r_id_i     : input  logic<AXI_ID_WIDTH>  ,
+    mst_r_user_i   : input  logic<AXI_USER_WIDTH>,
+    mst_r_ready_o  : output logic                ,
+    mst_r_valid_i  : input  logic                ,
+    mst_b_resp_i   : input  logic<2>             ,
+    mst_b_id_i     : input  logic<AXI_ID_WIDTH>  ,
+    mst_b_user_i   : input  logic<AXI_USER_WIDTH>,
+    mst_b_ready_o  : output logic                ,
+    mst_b_valid_i  : input  logic                ,
+) {
+    const RES_ID_WIDTH: u32 = if AXI_USER_AS_ID ? AXI_USER_ID_MSB - AXI_USER_ID_LSB + 1 : AXI_ID_WIDTH;
+
+    type axi_addr_t = logic<AXI_ADDR_WIDTH>               ;
+    type axi_data_t = logic<AXI_DATA_WIDTH>               ;
+    type axi_id_t   = logic<AXI_ID_WIDTH>                 ;
+    type axi_resp_t = logic<2>                            ;
+    type axi_user_t = logic<AXI_USER_WIDTH>               ;
+    type res_addr_t = logic<AXI_ADDR_WIDTH - AXI_ADDR_LSB>;
+    type res_id_t   = logic<RES_ID_WIDTH>                 ;
+
+    enum b_cmd_t: logic<2> {
+        B_REGULAR = 2'd0,
+        B_EXCLUSIVE,
+        B_INJECT,
+    }
+    import b_cmd_t::*;
+
+    struct b_inj_t {
+        id  : axi_id_t  ,
+        user: axi_user_t,
+    }
+
+    struct b_chan_t {
+        id  : axi_id_t  ,
+        user: axi_user_t,
+        resp: axi_resp_t,
+    }
+
+    struct r_chan_t {
+        id  : axi_id_t  ,
+        data: axi_data_t,
+        resp: axi_resp_t,
+        user: axi_user_t,
+        last: logic     ,
+    }
+
+    struct r_flight_t {
+        excl: logic,
+    }
+
+    struct w_cmd_t {
+        forward: logic     ,
+        id     : axi_id_t  ,
+        user   : axi_user_t,
+    }
+
+    struct w_flight_t {
+        addr: res_addr_t,
+        excl: logic     ,
+    }
+
+    struct wifq_exists_t {
+        data: w_flight_t                   ,
+        mask: logic     <$bits(w_flight_t)>,
+    }
+
+    enum ar_state_t: logic {
+        AR_IDLE,
+        AR_WAIT,
+    }
+    import ar_state_t::*;
+
+    enum aw_state_t: logic<2> {
+        AW_IDLE,
+        AW_WAIT,
+        AW_BURST,
+    }
+    import aw_state_t::*;
+
+    struct aw_chan_t {
+        addr  : axi_addr_t   ,
+        prot  : logic     <3>,
+        region: logic     <4>,
+        atop  : logic     <6>,
+        len   : logic     <8>,
+        size  : logic     <3>,
+        burst : logic     <2>,
+        cache : logic     <4>,
+        qos   : logic     <4>,
+        id    : axi_id_t     ,
+        user  : axi_user_t   ,
+    }
+
+    enum b_state_t: logic {
+        B_NORMAL,
+        B_FORWARD,
+    }
+    import b_state_t::*;
+
+    var b_status_inp_id: axi_id_t;
+    var b_status_oup_id: axi_id_t;
+    var rifq_oup_id    : axi_id_t;
+
+    var ar_push_addr      : res_addr_t;
+    var art_check_clr_addr: res_addr_t;
+
+    var art_set_id  : res_id_t;
+    var art_check_id: res_id_t;
+
+    var ar_push_excl: logic;
+    var ar_push_res : logic;
+
+    var art_check_clr_excl: logic;
+
+    var ar_push_valid    : logic;
+    var ar_push_ready    : logic;
+    var art_check_clr_req: logic;
+    var art_check_clr_gnt: logic;
+    var art_filter_valid : logic;
+    var art_filter_ready : logic;
+    var art_set_req      : logic;
+    var art_set_gnt      : logic;
+
+    var rifq_inp_req       : logic;
+    var rifq_inp_gnt       : logic;
+    var rifq_oup_req       : logic;
+    var rifq_oup_gnt       : logic;
+    var rifq_oup_pop       : logic;
+    var rifq_oup_data_valid: logic;
+
+    var rifq_inp_data: r_flight_t;
+    var rifq_oup_data: r_flight_t;
+
+    var wifq_exists        : logic;
+    var ar_wifq_exists_req : logic;
+    var ar_wifq_exists_gnt : logic;
+    var aw_wifq_exists_req : logic;
+    var aw_wifq_exists_gnt : logic;
+    var wifq_exists_req    : logic;
+    var wifq_exists_gnt    : logic;
+    var wifq_inp_gnt       : logic;
+    var wifq_oup_req       : logic;
+    var wifq_oup_gnt       : logic;
+    var wifq_oup_data_valid: logic;
+
+    var ar_wifq_exists_inp: wifq_exists_t;
+    var aw_wifq_exists_inp: wifq_exists_t;
+    var wifq_exists_inp   : wifq_exists_t;
+
+    var slv_b: b_chan_t;
+
+    var slv_b_valid: logic;
+    var slv_b_ready: logic;
+
+    var slv_r: r_chan_t;
+
+    var slv_r_valid: logic;
+    var slv_r_ready: logic;
+
+    var mst_b_valid: logic;
+    var mst_b_ready: logic;
+
+    var w_cmd_inp: w_cmd_t;
+    var w_cmd_oup: w_cmd_t;
+
+    var w_cmd_push : logic;
+    var w_cmd_pop  : logic;
+    var w_cmd_full : logic;
+    var w_cmd_empty: logic;
+
+    var b_inj_inp: b_inj_t;
+    var b_inj_oup: b_inj_t;
+
+    var b_inj_push : logic;
+    var b_inj_pop  : logic;
+    var b_inj_full : logic;
+    var b_inj_empty: logic;
+
+    var b_status_inp_cmd: b_cmd_t;
+    var b_status_oup_cmd: b_cmd_t;
+
+    var b_status_inp_req  : logic;
+    var b_status_oup_req  : logic;
+    var b_status_inp_gnt  : logic;
+    var b_status_oup_gnt  : logic;
+    var b_status_oup_pop  : logic;
+    var b_status_oup_valid: logic;
+
+    var art_check_res: logic;
+
+    var ar_state_d: ar_state_t;
+    var ar_state_q: ar_state_t;
+
+    var aw_state_d: aw_state_t;
+    var aw_state_q: aw_state_t;
+
+    var b_state_d: b_state_t;
+    var b_state_q: b_state_t;
+
+    var slv_aw: aw_chan_t;
+    var mst_aw: aw_chan_t;
+
+    var mst_aw_valid: logic;
+    var mst_aw_ready: logic;
+
+    var clr_addr_d: res_addr_t;
+    var clr_addr_q: res_addr_t;
+
+    var clr_id_d: res_id_t;
+    var clr_id_q: res_id_t;
+
+    var clr_len_d : logic<10 - AXI_ADDR_LSB + 1>;
+    var clr_len_q : logic<10 - AXI_ADDR_LSB + 1>;
+    var aw_res_len: logic<10 - AXI_ADDR_LSB + 1>;
+
+    var aw_wait_d: logic;
+    var aw_wait_q: logic;
+
+    #[allow(missing_port)]
+    inst i_read_in_flight_queue: common_cells::cc_id_queue #(
+        IdWidth        : AXI_ID_WIDTH       ,
+        Capacity       : AXI_MAX_READ_TXNS  ,
+        data_t         : r_flight_t         ,
+        FullBw         : FULL_BANDWIDTH     ,
+        CutOupPopInpGnt: CUT_OUP_POP_INP_GNT,
+    ) (
+        clk_i           : clk_i              ,
+        rst_ni          : rst_ni             ,
+        clr_i           : 1'b0               ,
+        inp_id_i        : slv_ar_id_i        ,
+        inp_data_i      : rifq_inp_data      ,
+        inp_req_i       : rifq_inp_req       ,
+        inp_gnt_o       : rifq_inp_gnt       ,
+        exists_req_i    : 1'b0               ,
+        exists_o        : _                  ,
+        exists_gnt_o    : _                  ,
+        oup_id_i        : rifq_oup_id        ,
+        oup_pop_i       : rifq_oup_pop       ,
+        oup_req_i       : rifq_oup_req       ,
+        oup_data_o      : rifq_oup_data      ,
+        oup_data_valid_o: rifq_oup_data_valid,
+        oup_gnt_o       : rifq_oup_gnt       ,
+        full_o          : _                  ,
+        empty_o         : _                  ,
+    );
+    assign rifq_inp_data.excl = ar_push_excl;
+
+    inst i_ar_push_fork: common_cells::cc_stream_fork #(
+        NumOup: 2,
+    ) (
+        clk_i  : clk_i                           ,
+        rst_ni : rst_ni                          ,
+        clr_i  : 1'b0                            ,
+        valid_i: ar_push_valid                   ,
+        ready_o: ar_push_ready                   ,
+        valid_o: {art_filter_valid, rifq_inp_req},
+        ready_i: {art_filter_ready, rifq_inp_gnt},
+    );
+
+    inst i_art_filter: common_cells::cc_stream_filter (
+        valid_i: art_filter_valid,
+        ready_o: art_filter_ready,
+        drop_i : !ar_push_res    ,
+        valid_o: art_set_req     ,
+        ready_i: art_set_gnt     ,
+    );
+
+    assign mst_ar_addr_o   = slv_ar_addr_i;
+    assign mst_ar_prot_o   = slv_ar_prot_i;
+    assign mst_ar_region_o = slv_ar_region_i;
+    assign mst_ar_len_o    = slv_ar_len_i;
+    assign mst_ar_size_o   = slv_ar_size_i;
+    assign mst_ar_burst_o  = slv_ar_burst_i;
+    assign mst_ar_lock_o   = 1'b0;
+    assign mst_ar_cache_o  = slv_ar_cache_i;
+    assign mst_ar_qos_o    = slv_ar_qos_i;
+    assign mst_ar_id_o     = slv_ar_id_i;
+    assign mst_ar_user_o   = slv_ar_user_i;
+    assign slv_r.data      = mst_r_data_i;
+    assign slv_r.last      = mst_r_last_i;
+    assign slv_r.id        = mst_r_id_i;
+    assign slv_r.user      = mst_r_user_i;
+
+    always_comb {
+        mst_r_ready_o = 1'b0;
+        slv_r.resp    = '0;
+        slv_r_valid   = 1'b0;
+        rifq_oup_id   = '0;
+        rifq_oup_pop  = 1'b0;
+        rifq_oup_req  = 1'b0;
+        if mst_r_valid_i && slv_r_ready {
+            rifq_oup_id  = mst_r_id_i;
+            rifq_oup_pop = mst_r_last_i;
+            rifq_oup_req = 1'b1;
+            if rifq_oup_gnt {
+                mst_r_ready_o = 1'b1;
+                if mst_r_resp_i[1] == 1'b0 {
+                    slv_r.resp = {1'b0, rifq_oup_data.excl};
+                } else {
+                    slv_r.resp = mst_r_resp_i;
+                }
+                slv_r_valid = 1'b1;
+            }
+        }
+    }
+
+    always_comb {
+        mst_ar_valid_o                = 1'b0;
+        slv_ar_ready_o                = 1'b0;
+        ar_push_addr                  = '0;
+        ar_push_excl                  = '0;
+        ar_push_res                   = '0;
+        ar_push_valid                 = 1'b0;
+        ar_wifq_exists_inp.data.addr  = '0;
+        ar_wifq_exists_inp.data.excl  = 1'b0;
+        ar_wifq_exists_inp.mask       = '1;
+        ar_wifq_exists_inp.mask[12:0] = '0;
+        ar_wifq_exists_req            = 1'b0;
+        ar_state_d                    = ar_state_q;
+
+        case ar_state_q {
+            AR_IDLE: {
+                if slv_ar_valid_i {
+                    ar_push_addr = slv_ar_addr_i[AXI_ADDR_WIDTH - 1:AXI_ADDR_LSB];
+                    ar_push_excl = (slv_ar_addr_i >= ADDR_BEGIN && slv_ar_addr_i <= ADDR_END && slv_ar_lock_i
+                        && slv_ar_len_i == 8'h00);
+                    if ar_push_excl {
+                        ar_wifq_exists_inp.data.addr = slv_ar_addr_i[AXI_ADDR_WIDTH - 1:AXI_ADDR_LSB];
+                        ar_wifq_exists_req           = 1'b1;
+                        if ar_wifq_exists_gnt {
+                            ar_push_res   = !wifq_exists;
+                            ar_push_valid = 1'b1;
+                        }
+                    } else {
+                        ar_push_res   = 1'b0;
+                        ar_push_valid = 1'b1;
+                    }
+                    if ar_push_ready {
+                        mst_ar_valid_o = 1'b1;
+                        if mst_ar_ready_i {
+                            slv_ar_ready_o = 1'b1;
+                        } else {
+                            ar_state_d = AR_WAIT;
+                        }
+                    }
+                }
+            }
+
+            AR_WAIT: {
+                mst_ar_valid_o = slv_ar_valid_i;
+                slv_ar_ready_o = mst_ar_ready_i;
+                if mst_ar_ready_i && mst_ar_valid_o {
+                    ar_state_d = AR_IDLE;
+                }
+            }
+
+            default: {
+                ar_state_d = AR_IDLE;
+            }
+        }
+    }
+
+    inst i_w_cmd_fifo: common_cells::cc_fifo #(
+        FallThrough: 1'b0              ,
+        data_t     : w_cmd_t           ,
+        Depth      : AXI_MAX_WRITE_TXNS,
+    ) (
+        clk_i  : clk_i      ,
+        rst_ni : rst_ni     ,
+        clr_i  : 1'b0       ,
+        flush_i: 1'b0       ,
+        full_o : w_cmd_full ,
+        empty_o: w_cmd_empty,
+        usage_o: _          ,
+        data_i : w_cmd_inp  ,
+        push_i : w_cmd_push ,
+        data_o : w_cmd_oup  ,
+        pop_i  : w_cmd_pop  ,
+    );
+
+    type b_cmd_flat_t          = logic       <$bits(b_cmd_t)>;
+    var b_status_inp_cmd_flat: b_cmd_flat_t                ;
+    var b_status_oup_cmd_flat: b_cmd_flat_t                ;
+    assign b_status_inp_cmd_flat = b_status_inp_cmd as b_cmd_flat_t;
+    #[allow(missing_port)]
+    inst i_b_status_queue: common_cells::cc_id_queue #(
+        IdWidth        : AXI_ID_WIDTH       ,
+        Capacity       : AXI_MAX_WRITE_TXNS ,
+        data_t         : b_cmd_flat_t       ,
+        FullBw         : FULL_BANDWIDTH     ,
+        CutOupPopInpGnt: CUT_OUP_POP_INP_GNT,
+    ) (
+        clk_i           : clk_i                ,
+        rst_ni          : rst_ni               ,
+        clr_i           : 1'b0                 ,
+        inp_id_i        : b_status_inp_id      ,
+        inp_data_i      : b_status_inp_cmd_flat,
+        inp_req_i       : b_status_inp_req     ,
+        inp_gnt_o       : b_status_inp_gnt     ,
+        exists_req_i    : 1'b0                 ,
+        exists_o        : _                    ,
+        exists_gnt_o    : _                    ,
+        oup_id_i        : b_status_oup_id      ,
+        oup_pop_i       : b_status_oup_pop     ,
+        oup_req_i       : b_status_oup_req     ,
+        oup_data_o      : b_status_oup_cmd_flat,
+        oup_data_valid_o: b_status_oup_valid   ,
+        oup_gnt_o       : b_status_oup_gnt     ,
+        full_o          : _                    ,
+        empty_o         : _                    ,
+    );
+    assign b_status_oup_cmd = b_status_oup_cmd_flat as b_cmd_t;
+
+    inst i_write_in_flight_queue: common_cells::cc_id_queue #(
+        IdWidth        : AXI_ID_WIDTH       ,
+        Capacity       : AXI_MAX_WRITE_TXNS ,
+        data_t         : w_flight_t         ,
+        FullBw         : FULL_BANDWIDTH     ,
+        CutOupPopInpGnt: CUT_OUP_POP_INP_GNT,
+    ) (
+        clk_i           : clk_i                                                          ,
+        rst_ni          : rst_ni                                                         ,
+        clr_i           : 1'b0                                                           ,
+        inp_id_i        : mst_aw_id_o                                                    ,
+        inp_data_i      : {mst_aw_addr_o[AXI_ADDR_WIDTH - 1:AXI_ADDR_LSB], slv_aw_lock_i},
+        inp_req_i       : mst_aw_valid && mst_aw_ready,
+        inp_gnt_o       : wifq_inp_gnt                                                   ,
+        exists_data_i   : wifq_exists_inp.data                                           ,
+        exists_mask_i   : wifq_exists_inp.mask                                           ,
+        exists_req_i    : wifq_exists_req                                                ,
+        exists_o        : wifq_exists                                                    ,
+        exists_gnt_o    : wifq_exists_gnt                                                ,
+        oup_id_i        : mst_b_id_i                                                     ,
+        oup_pop_i       : 1'b1                                                           ,
+        oup_req_i       : wifq_oup_req                                                   ,
+        oup_data_o      : _                                                              ,
+        oup_data_valid_o: wifq_oup_data_valid                                            ,
+        oup_gnt_o       : wifq_oup_gnt                                                   ,
+        full_o          : _                                                              ,
+        empty_o         : _                                                              ,
+    );
+
+    inst i_wifq_exists_arb: common_cells::cc_stream_arbiter #(
+        data_t: wifq_exists_t,
+        NumInp: 2            ,
+    ) (
+        clk_i      : clk_i                                   ,
+        rst_ni     : rst_ni                                  ,
+        clr_i      : 1'b0                                    ,
+        inp_data_i : {ar_wifq_exists_inp, aw_wifq_exists_inp},
+        inp_valid_i: {ar_wifq_exists_req, aw_wifq_exists_req},
+        inp_ready_o: {ar_wifq_exists_gnt, aw_wifq_exists_gnt},
+        oup_data_o : wifq_exists_inp                         ,
+        oup_valid_o: wifq_exists_req                         ,
+        oup_ready_i: wifq_exists_gnt                         ,
+    );
+
+    inst i_mst_b_fork: common_cells::cc_stream_fork #(
+        NumOup: 2,
+    ) (
+        clk_i  : clk_i                      ,
+        rst_ni : rst_ni                     ,
+        clr_i  : 1'b0                       ,
+        valid_i: mst_b_valid_i              ,
+        ready_o: mst_b_ready_o              ,
+        valid_o: {mst_b_valid, wifq_oup_req},
+        ready_i: {mst_b_ready, wifq_oup_gnt},
+    );
+
+    inst i_b_inj_fifo: common_cells::cc_fifo #(
+        FallThrough: 1'b0              ,
+        data_t     : b_inj_t           ,
+        Depth      : AXI_MAX_WRITE_TXNS,
+    ) (
+        clk_i  : clk_i      ,
+        rst_ni : rst_ni     ,
+        clr_i  : 1'b0       ,
+        flush_i: 1'b0       ,
+        full_o : b_inj_full ,
+        empty_o: b_inj_empty,
+        usage_o: _          ,
+        data_i : b_inj_inp  ,
+        push_i : b_inj_push ,
+        data_o : b_inj_oup  ,
+        pop_i  : b_inj_pop  ,
+    );
+
+    assign slv_aw = {
+        slv_aw_addr_i, slv_aw_prot_i, slv_aw_region_i, slv_aw_atop_i, slv_aw_len_i, slv_aw_size_i, slv_aw_burst_i,
+        slv_aw_cache_i, slv_aw_qos_i, slv_aw_id_i, slv_aw_user_i
+    };
+    assign {mst_aw_addr_o, mst_aw_prot_o, mst_aw_region_o, mst_aw_atop_o, mst_aw_len_o, mst_aw_size_o, mst_aw_burst_o, mst_aw_cache_o, mst_aw_qos_o, mst_aw_id_o, mst_aw_user_o} = mst_aw;
+
+    inst i_aw_trans_reg: common_cells::cc_fall_through_register #(
+        data_t: aw_chan_t,
+    ) (
+        clk_i  : clk_i         ,
+        rst_ni : rst_ni        ,
+        clr_i  : 1'b0          ,
+        valid_i: mst_aw_valid  ,
+        ready_o: mst_aw_ready  ,
+        data_i : slv_aw        ,
+        valid_o: mst_aw_valid_o,
+        ready_i: mst_aw_ready_i,
+        data_o : mst_aw        ,
+    );
+
+    assign mst_aw_lock_o = 1'b0;
+    assign mst_w_data_o  = slv_w_data_i;
+    assign mst_w_strb_o  = slv_w_strb_i;
+    assign mst_w_user_o  = slv_w_user_i;
+    assign mst_w_last_o  = slv_w_last_i;
+
+    always_comb {
+        aw_res_len = slv_aw_len_i + 1;
+        if slv_aw_size_i >: AXI_ADDR_LSB {
+            aw_res_len = (slv_aw_len_i + 1) << (slv_aw_size_i - AXI_ADDR_LSB);
+        } else if slv_aw_size_i <: AXI_ADDR_LSB {
+            aw_res_len = (slv_aw_len_i + 1) >> (AXI_ADDR_LSB - slv_aw_size_i);
+        }
+    }
+
+    always_comb {
+        mst_aw_valid            = 1'b0;
+        slv_aw_ready_o          = 1'b0;
+        art_check_clr_addr      = '0;
+        art_check_clr_excl      = '0;
+        art_check_clr_req       = 1'b0;
+        aw_wifq_exists_inp.data = '0;
+        aw_wifq_exists_inp.mask = '1;
+        aw_wifq_exists_req      = 1'b0;
+        b_status_inp_id         = '0;
+        b_status_inp_cmd        = B_REGULAR;
+        b_status_inp_req        = 1'b0;
+        w_cmd_inp               = '0;
+        w_cmd_push              = 1'b0;
+        aw_state_d              = aw_state_q;
+        clr_addr_d              = clr_addr_q;
+        clr_len_d               = clr_len_q;
+        clr_id_d                = clr_id_q;
+        aw_wait_d               = aw_wait_q;
+
+        case aw_state_q {
+            AW_IDLE      : {
+                if slv_aw_valid_i && !w_cmd_full && b_status_inp_gnt && wifq_inp_gnt {
+                    if slv_aw_addr_i >= ADDR_BEGIN && slv_aw_addr_i <= ADDR_END {
+                        if !(slv_ar_valid_i && slv_ar_lock_i && slv_ar_addr_i[AXI_ADDR_WIDTH - 1:AXI_ADDR_LSB]
+                            == slv_aw_addr_i[AXI_ADDR_WIDTH - 1:AXI_ADDR_LSB]) {
+                            aw_wifq_exists_inp.data.addr = slv_aw_addr_i[AXI_ADDR_WIDTH - 1:AXI_ADDR_LSB];
+                            aw_wifq_exists_inp.data.excl = 1'b1;
+                            if slv_aw_len_i >: 0 {
+                                aw_wifq_exists_inp.mask[12:1] = '0;
+                            }
+                            aw_wifq_exists_req = 1'b1;
+                            if aw_wifq_exists_gnt && !wifq_exists {
+                                art_check_clr_addr = slv_aw_addr_i[AXI_ADDR_WIDTH - 1:AXI_ADDR_LSB];
+                                art_check_clr_excl = slv_aw_lock_i;
+                                if mst_aw_ready {
+                                    art_check_clr_req = 1'b1;
+                                }
+                                if art_check_clr_gnt {
+                                    if slv_aw_lock_i && slv_aw_len_i == 8'h00 {
+                                        if art_check_res {
+                                            mst_aw_valid   = 1'b1;
+                                            slv_aw_ready_o = mst_aw_ready;
+                                            if !mst_aw_ready {
+                                                aw_state_d = AW_WAIT;
+                                            }
+                                        } else {
+                                            slv_aw_ready_o = 1'b1;
+                                        }
+                                        w_cmd_inp        = w_cmd_t'{
+                                            forward         : art_check_res,
+                                            id              : slv_aw_id_i  ,
+                                            user            : slv_aw_user_i
+                                        };
+                                        w_cmd_push       = 1'b1;
+                                        b_status_inp_cmd = if art_check_res ? B_EXCLUSIVE : B_INJECT;
+                                    } else {
+                                        mst_aw_valid     = 1'b1;
+                                        slv_aw_ready_o   = mst_aw_ready;
+                                        w_cmd_inp        = w_cmd_t'{forward: 1'b1, id: '0, user: '0};
+                                        w_cmd_push       = 1'b1;
+                                        b_status_inp_cmd = B_REGULAR;
+                                        if aw_res_len >: 1 {
+                                            clr_addr_d = slv_aw_addr_i[AXI_ADDR_WIDTH - 1:AXI_ADDR_LSB] + 1;
+                                            clr_len_d  = aw_res_len - 1;
+                                            clr_id_d   = slv_aw_id_i;
+                                            aw_wait_d  = ~mst_aw_ready;
+                                            aw_state_d = AW_BURST;
+                                        } else if !mst_aw_ready {
+                                            aw_state_d = AW_WAIT;
+                                        }
+                                    }
+                                    b_status_inp_id  = slv_aw_id_i;
+                                    b_status_inp_req = 1'b1;
+                                }
+                            }
+                        }
+                    } else {
+                        mst_aw_valid   = 1'b1;
+                        slv_aw_ready_o = mst_aw_ready;
+                        if mst_aw_ready {
+                            w_cmd_inp        = w_cmd_t'{forward: 1'b1, id: '0, user: '0};
+                            w_cmd_push       = 1'b1;
+                            b_status_inp_id  = slv_aw_id_i;
+                            b_status_inp_cmd = B_REGULAR;
+                            b_status_inp_req = 1'b1;
+                        }
+                    }
+                }
+            }
+
+            AW_WAIT: {
+                mst_aw_valid   = 1'b1;
+                slv_aw_ready_o = mst_aw_ready;
+                if mst_aw_ready {
+                    aw_state_d = AW_IDLE;
+                }
+            }
+
+            AW_BURST: {
+                mst_aw_valid = aw_wait_q;
+                aw_wait_d    = aw_wait_q & ~mst_aw_ready;
+                if !(slv_ar_valid_i && slv_ar_lock_i && slv_ar_addr_i[AXI_ADDR_WIDTH - 1:AXI_ADDR_LSB] == clr_addr_q) {
+                    art_check_clr_addr = clr_addr_q;
+                    art_check_clr_req  = 1'b1;
+                    clr_addr_d         = clr_addr_q + 1;
+                    clr_len_d          = clr_len_q - 1;
+                    if clr_len_q == 'd1 {
+                        aw_state_d = if aw_wait_d ? AW_WAIT : AW_IDLE;
+                    }
+                }
+            }
+
+            default: aw_state_d = AW_IDLE;
+        }
+    }
+
+    always_comb {
+        mst_w_valid_o = 1'b0;
+        slv_w_ready_o = 1'b0;
+        b_inj_inp     = '0;
+        b_inj_push    = 1'b0;
+        w_cmd_pop     = 1'b0;
+        if slv_w_valid_i && !w_cmd_empty && !b_inj_full {
+            if w_cmd_oup.forward {
+                mst_w_valid_o = 1'b1;
+                slv_w_ready_o = mst_w_ready_i;
+            } else {
+                slv_w_ready_o = 1'b1;
+            }
+            if slv_w_ready_o && slv_w_last_i {
+                w_cmd_pop = 1'b1;
+                if !w_cmd_oup.forward {
+                    b_inj_inp  = b_inj_t'{id: w_cmd_oup.id, user: w_cmd_oup.user};
+                    b_inj_push = 1'b1;
+                }
+            }
+        }
+    }
+
+    always_comb {
+        slv_b.id         = mst_b_id_i;
+        slv_b.resp       = mst_b_resp_i;
+        slv_b.user       = mst_b_user_i;
+        slv_b_valid      = 1'b0;
+        mst_b_ready      = 1'b0;
+        b_inj_pop        = 1'b0;
+        b_status_oup_id  = '0;
+        b_status_oup_req = 1'b0;
+        b_state_d        = b_state_q;
+
+        case b_state_q {
+            B_NORMAL: {
+                if !b_inj_empty {
+                    b_status_oup_id  = b_inj_oup.id;
+                    b_status_oup_req = 1'b1;
+                    if b_status_oup_gnt && b_status_oup_valid {
+                        if b_status_oup_cmd == B_INJECT {
+                            slv_b.id    = b_inj_oup.id;
+                            slv_b.resp  = axi::axi_pkg::RESP_OKAY;
+                            slv_b.user  = b_inj_oup.user;
+                            slv_b_valid = 1'b1;
+                            b_inj_pop   = slv_b_ready;
+                        } else {
+                            b_state_d = B_FORWARD;
+                        }
+                    }
+                } else if mst_b_valid {
+                    b_status_oup_id  = mst_b_id_i;
+                    b_status_oup_req = 1'b1;
+                    if b_status_oup_gnt && b_status_oup_valid {
+                        if mst_b_resp_i[1] == 1'b0 {
+                            slv_b.resp = {1'b0, (b_status_oup_cmd == B_EXCLUSIVE)};
+                        } else {
+                            slv_b.resp = mst_b_resp_i;
+                        }
+                        slv_b_valid = 1'b1;
+                        mst_b_ready = slv_b_ready;
+                    }
+                }
+            }
+
+            B_FORWARD: {
+                if mst_b_valid {
+                    b_status_oup_id  = mst_b_id_i;
+                    b_status_oup_req = 1'b1;
+                    if b_status_oup_gnt && b_status_oup_valid {
+                        if mst_b_resp_i[1] == 1'b0 {
+                            slv_b.resp = {1'b0, (b_status_oup_cmd == B_EXCLUSIVE)};
+                        } else {
+                            slv_b.resp = mst_b_resp_i;
+                        }
+                        slv_b_valid = 1'b1;
+                        mst_b_ready = slv_b_ready;
+                        if slv_b_ready {
+                            b_state_d = B_NORMAL;
+                        }
+                    }
+                }
+            }
+
+            default: b_state_d = B_NORMAL;
+        }
+    }
+
+    assign b_status_oup_pop = slv_b_valid && slv_b_ready;
+
+    inst slv_b_reg: common_cells::cc_stream_register #(
+        data_t: b_chan_t,
+    ) (
+        clk_i  : clk_i                                   ,
+        rst_ni : rst_ni                                  ,
+        clr_i  : 1'b0                                    ,
+        valid_i: slv_b_valid                             ,
+        ready_o: slv_b_ready                             ,
+        data_i : slv_b                                   ,
+        valid_o: slv_b_valid_o                           ,
+        ready_i: slv_b_ready_i                           ,
+        data_o : {slv_b_id_o, slv_b_user_o, slv_b_resp_o},
+    );
+
+    inst slv_r_reg: common_cells::cc_spill_register #(
+        data_t: r_chan_t,
+    ) (
+        clk_i  : clk_i                                                               ,
+        rst_ni : rst_ni                                                              ,
+        clr_i  : 1'b0                                                                ,
+        valid_i: slv_r_valid                                                         ,
+        ready_o: slv_r_ready                                                         ,
+        data_i : slv_r                                                               ,
+        valid_o: slv_r_valid_o                                                       ,
+        ready_i: slv_r_ready_i                                                       ,
+        data_o : {slv_r_id_o, slv_r_data_o, slv_r_resp_o, slv_r_user_o, slv_r_last_o},
+    );
+
+    assign art_check_id = if (aw_state_q == AW_BURST) ?
+        clr_id_q
+    : if AXI_USER_AS_ID ?
+        slv_aw_user_i[AXI_USER_ID_MSB:AXI_USER_ID_LSB]
+    :
+        slv_aw_id_i
+    ;
+    assign art_set_id   = if AXI_USER_AS_ID ? slv_ar_user_i[AXI_USER_ID_MSB:AXI_USER_ID_LSB] : slv_ar_id_i;
+    inst i_art: axi_res_tbl #(
+        AXI_ADDR_WIDTH  : AXI_ADDR_WIDTH - AXI_ADDR_LSB,
+        AXI_ID_WIDTH    : RES_ID_WIDTH                 ,
+        NUM_RESERVATIONS: NUM_RESERVATIONS             ,
+    ) (
+        clk_i           : clk_i             ,
+        rst_ni          : rst_ni            ,
+        check_clr_addr_i: art_check_clr_addr,
+        check_id_i      : art_check_id      ,
+        check_clr_excl_i: art_check_clr_excl,
+        check_res_o     : art_check_res     ,
+        check_clr_req_i : art_check_clr_req ,
+        check_clr_gnt_o : art_check_clr_gnt ,
+        set_addr_i      : ar_push_addr      ,
+        set_id_i        : art_set_id        ,
+        set_req_i       : art_set_req       ,
+        set_gnt_o       : art_set_gnt       ,
+    );
+
+    always_ff (clk_i, rst_ni) {
+        if_reset {
+            ar_state_q = AR_IDLE;
+            aw_state_q = AW_IDLE;
+            b_state_q  = B_NORMAL;
+            clr_addr_q = '0;
+            clr_len_q  = '0;
+            clr_id_q   = '0;
+            aw_wait_q  = '0;
+        } else {
+            ar_state_q = ar_state_d;
+            aw_state_q = aw_state_d;
+            b_state_q  = b_state_d;
+            clr_addr_q = clr_addr_d;
+            clr_len_q  = clr_len_d;
+            clr_id_q   = clr_id_d;
+            aw_wait_q  = aw_wait_d;
+        }
+    }
+}
